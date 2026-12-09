@@ -1,6 +1,7 @@
 # Copyright 2016-2017 Versada <https://versada.eu/>
 # Copyright 2026 Therp BV <https://therp.nl/>
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl).
+import contextvars
 import inspect
 import logging
 import sys
@@ -129,6 +130,16 @@ class TestClientSetup(TransactionCase):
 
     def test_initialize_raven_sets_dsn(self):
         self.assertEqual(self.client.dsn, self.dsn)
+
+    def test_include_context_in_fresh_context(self):
+        """Odoo's threaded server runs each connection in a fresh
+        contextvars.Context: the include_context tag must still reach its events,
+        or before_send adds no user or request context to them."""
+        level, msg = logging.ERROR, "Test event from a fresh context"
+        contextvars.Context().run(self.log, level, msg)
+        event = self.client.transport.has_event("error", msg)
+        self.assertTrue(event, msg=f"Event: {msg} was not captured")
+        self.assertTrue(event.get("tags", {}).get("include_context"))
 
     def test_ignore_low_level_event(self):
         level, msg = logging.WARNING, "Test event, can be ignored"
