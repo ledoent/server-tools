@@ -143,14 +143,25 @@ def initialize_sentry(config):
 
     options["integrations"] = [
         options["logging_level"],
-        ThreadingIntegration(propagate_hub=True),
+        # propagate_hub is the deprecated name of propagate_scope. Which scopes a
+        # new thread gets depends on the sdk: 2.22.0 hands it its parent's own
+        # scope objects (Odoo's cron threads then share one set of tags and
+        # breadcrumbs), 2.78.0 a fork of them.
+        ThreadingIntegration(propagate_scope=True),
     ]
     # Remove logging_level, since in sentry_sdk is include in 'integrations'
     del options["logging_level"]
 
     client = sentry_sdk.init(**options)
 
-    sentry_sdk.set_tag("include_context", config.get("sentry_include_context", True))
+    # On the global scope, not this thread's isolation scope: Odoo's threaded server
+    # runs each connection in a fresh contextvars.Context (odoo/service/server.py),
+    # where this thread's scopes are not visible. A tag set here would then be
+    # missing from every request's event, and before_send would add no user or
+    # request context to it.
+    sentry_sdk.get_global_scope().set_tag(
+        "include_context", config.get("sentry_include_context", True)
+    )
 
     if exclude_loggers:
         for item in exclude_loggers:
