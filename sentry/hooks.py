@@ -41,7 +41,7 @@ HAS_SENTRY_SDK = True
 _ORIGINAL_APPLICATION_CALL = None
 try:
     import sentry_sdk
-    from sentry_sdk.integrations.logging import ignore_logger
+    from sentry_sdk.integrations import logging as sentry_logging
     from sentry_sdk.integrations.threading import ThreadingIntegration
     from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 except ImportError:  # pragma: no cover
@@ -74,7 +74,13 @@ def before_send(event, hint):
             return None
 
     if event.setdefault("tags", {}).get("include_context"):
-        cxtest = get_extra_context(odoo.http.request)
+        # sentry-sdk 3.x drops the event when a callback raises: a failure to read
+        # the request must cost the context, not the event.
+        try:
+            cxtest = get_extra_context(odoo.http.request)
+        except Exception:
+            _logger.debug("sentry: could not read the request context", exc_info=True)
+            cxtest = {}
         info_request = ["tags", "user", "extra", "request"]
 
         for item in info_request:
@@ -85,6 +91,49 @@ def before_send(event, hint):
     raven_processor.process(event)
 
     return event
+
+
+def ignore_logger_everywhere(name):
+    """Keep logger `name` out of events, breadcrumbs and Sentry Logs.
+
+    3.0 swapped the names: 2.x `ignore_logger` covers events and breadcrumbs (and
+    `ignore_logger_for_sentry_logs` the logs), while 3.x `ignore_logger` covers
+    only Sentry Logs and `ignore_logger_for_events` the rest. Calling
+    `ignore_logger` alone on 3.x would leave werkzeug in every event.
+    """
+    for func in (
+        "ignore_logger_for_events",
+        "ignore_logger",
+        "ignore_logger_for_sentry_logs",
+    ):
+        if hasattr(sentry_logging, func):
+            getattr(sentry_logging, func)(name)
+
+
+def _sdk3_options(config):
+    """Init options for sentry-sdk 3.x that stand in for the 2.x ones it removed.
+
+    - send_default_pii -> data_collection. Its defaults collect more than
+      send_default_pii=False did, so unless PII was asked for, apply the
+      restriction the 3.x migration guide gives to match it.
+    - include_local_variables -> data_collection's stack_frame_variables. 3.x no
+      longer scrubs frame variables by default; denylist mode keeps 2.x's scrubbing
+      of names such as password or token (this addon's processor still runs too).
+    - propagate_traces: removed, in favour of trace_propagation_targets.
+    """
+    send_pii = const.to_bool(config.get("sentry_send_default_pii"), False)
+    local_vars = const.to_bool(config.get("sentry_include_local_variables"), True)
+    data_collection = {} if send_pii else dict(const.DATA_COLLECTION_NO_PII)
+    data_collection["stack_frame_variables"] = (
+        {"mode": "denylist"} if local_vars else False
+    )
+    if config.get("sentry_propagate_traces") not in (None, ""):
+        _logger.warning(
+            "sentry_propagate_traces is ignored by sentry-sdk %s: set "
+            "trace_propagation_targets instead",
+            ".".join(map(str, const.SDK_VERSION)),
+        )
+    return {"data_collection": data_collection}
 
 
 def get_odoo_commit(odoo_dir):
@@ -141,8 +190,17 @@ def initialize_sentry(config):
 
     options["before_send"] = before_send
 
+    if const.SDK_3:
+        options.update(_sdk3_options(config))
+    elif not options.get("send_default_pii"):
+        # Unset means the same, and 2.78+ warns that send_default_pii is
+        # deprecated whenever it is passed at all, False included.
+        options.pop("send_default_pii", None)
+
     options["integrations"] = [
-        options["logging_level"],
+        const.get_sentry_logging(
+            options["logging_level"], config.get("sentry_logs_level") or None
+        ),
         # propagate_hub is the deprecated name of propagate_scope. Which scopes a
         # new thread gets depends on the sdk: 2.22.0 hands it its parent's own
         # scope objects (Odoo's cron threads then share one set of tags and
@@ -152,7 +210,9 @@ def initialize_sentry(config):
     # Remove logging_level, since in sentry_sdk is include in 'integrations'
     del options["logging_level"]
 
-    client = sentry_sdk.init(**options)
+    sentry_sdk.init(**options)
+    # 2.x returns an init guard, 3.x nothing: hand back the client itself.
+    client = sentry_sdk.get_client()
 
     # On the global scope, not this thread's isolation scope: Odoo's threaded server
     # runs each connection in a fresh contextvars.Context (odoo/service/server.py),
@@ -165,7 +225,7 @@ def initialize_sentry(config):
 
     if exclude_loggers:
         for item in exclude_loggers:
-            ignore_logger(item)
+            ignore_logger_everywhere(item)
 
     global _ORIGINAL_APPLICATION_CALL
 

@@ -5,9 +5,10 @@ import contextvars
 import inspect
 import logging
 import sys
+import warnings
 from unittest.mock import patch
 
-from sentry_sdk.integrations.logging import _IGNORED_LOGGERS
+from sentry_sdk.integrations import logging as sentry_logging
 from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 from sentry_sdk.transport import HttpTransport
 
@@ -16,6 +17,7 @@ import odoo.http.router
 from odoo import exceptions
 from odoo.tests import TransactionCase
 
+from .. import const
 from .. import hooks as sentry_hooks
 from ..const import to_int_if_defined
 from ..hooks import before_send, initialize_sentry
@@ -25,8 +27,14 @@ RELEASE = "test@1.2.3"
 
 
 def remove_handler_ignore(handler_name):
-    """Removes handlers of handlers ignored list."""
-    _IGNORED_LOGGERS.discard(handler_name)
+    """Removes handlers of handlers ignored list (each sdk's sets: 2.x
+    _IGNORED_LOGGERS, 3.x _IGNORED_LOGGERS_EVENTS, and the Sentry Logs one)."""
+    for name in (
+        "_IGNORED_LOGGERS",
+        "_IGNORED_LOGGERS_EVENTS",
+        "_IGNORED_LOGGERS_SENTRY_LOGS",
+    ):
+        getattr(sentry_logging, name, set()).discard(handler_name)
 
 
 class TestException(exceptions.UserError):
@@ -89,7 +97,7 @@ class TestClientSetup(TransactionCase):
                 "sentry_logging_level": "error",
             }
         )
-        self.client = initialize_sentry(sentry_hooks.sentry_config)._client
+        self.client = initialize_sentry(sentry_hooks.sentry_config)
         self.client.transport = InMemoryTransport({"dsn": self.dsn})
 
         # Setup our own logger so we don't flood stderr with error logs
@@ -185,7 +193,7 @@ class TestClientSetup(TransactionCase):
                 "sentry_ignore_exceptions": "odoo.exceptions.UserError",
             }
         )
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
         client.transport = InMemoryTransport({"dsn": self.dsn})
         level, msg = logging.ERROR, "Test exception"
         try:
@@ -199,7 +207,7 @@ class TestClientSetup(TransactionCase):
     def test_capture_exceptions_with_no_exc_info(self):
         """A UserError that isn't in the DEFAULT_IGNORED_EXCEPTIONS list is captured
         (there is no exc_info in the ValidationError exception)."""
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
         client.transport = InMemoryTransport({"dsn": self.dsn})
         level, msg = logging.ERROR, "Test exception"
 
@@ -213,7 +221,7 @@ class TestClientSetup(TransactionCase):
     def test_ignore_exceptions_with_no_exc_info(self):
         """A UserError that is in the DEFAULT_IGNORED_EXCEPTIONS is not captured
         (there is no exc_info in the ValidationError exception)."""
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
         client.transport = InMemoryTransport({"dsn": self.dsn})
         level, msg = logging.ERROR, "Test exception"
 
@@ -230,7 +238,7 @@ class TestClientSetup(TransactionCase):
                 "sentry_exclude_loggers": self.logger.name,
             }
         )
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
         client.transport = InMemoryTransport({"dsn": self.dsn})
         level, msg = logging.ERROR, f"Test exclude logger {__name__}"
         self.log(level, msg)
@@ -245,7 +253,7 @@ class TestClientSetup(TransactionCase):
                 "sentry_logging_level": "foo_bar",
             }
         )
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
         client.transport = InMemoryTransport({"dsn": self.dsn})
         level, msg = logging.WARNING, "Test we use the default"
         self.log(level, msg)
@@ -258,7 +266,7 @@ class TestClientSetup(TransactionCase):
     @patch("odoo.addons.sentry.hooks.get_odoo_commit", return_value=GIT_SHA)
     def test_config_odoo_dir(self, get_odoo_commit):
         self.patch_config({"sentry_odoo_dir": "/opt/odoo/core"})
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
 
         self.assertEqual(
             client.options["release"],
@@ -274,7 +282,7 @@ class TestClientSetup(TransactionCase):
                 "sentry_release": RELEASE,
             }
         )
-        client = initialize_sentry(sentry_hooks.sentry_config)._client
+        client = initialize_sentry(sentry_hooks.sentry_config)
 
         self.assertEqual(
             client.options["release"],
@@ -360,3 +368,122 @@ class TestClientSetup(TransactionCase):
         finally:
             odoo.http.router.root = original_root
             odoo.http.router.Application = original_application
+
+    def _items_of_type(self, client, item_type):
+        return [
+            item
+            for envelope in client.transport.envelopes
+            for item in envelope.items
+            if item.type == item_type
+        ]
+
+    def _quiet_logger(self, name):
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+        logger.addHandler(NoopHandler())
+        logger.propagate = False
+        return logger
+
+    def test_sentry_logs_off_by_default(self):
+        """The addon's breadcrumb setting must not turn Sentry Logs on: on
+        sentry-sdk 3.x the LoggingIntegration's `level` is the Sentry Logs level,
+        and its log batcher could deadlock before 3.1 (sentry-python#7775)."""
+        level, msg = logging.ERROR, "Test event, no Sentry Log for it"
+        self.log(level, msg)
+        self.client.flush()
+        self.assertEventCaptured(self.client, "error", msg)
+        self.assertFalse(self._items_of_type(self.client, "log"))
+
+    def test_sentry_logs_opt_in(self):
+        """sentry_logs_level turns Sentry Logs on where the sdk batches them safely
+        (3.1 and later), and is refused before that."""
+        self.patch_config({"sentry_logs_level": "warn"})
+        client = initialize_sentry(sentry_hooks.sentry_config)
+        client.transport = InMemoryTransport({"dsn": self.dsn})
+        self.log(logging.WARNING, "Test Sentry Log")
+        client.flush()
+        logs = self._items_of_type(client, "log")
+        if const.sentry_logs_supported():
+            self.assertTrue(logs, "sentry_logs_level=warn sent no Sentry Log")
+        else:
+            self.assertFalse(logs, f"Sentry Logs turned on with {const.VERSION}")
+
+    def test_exclude_logger_breadcrumbs(self):
+        """sentry_exclude_loggers keeps a logger out of breadcrumbs as well as
+        events. 3.x renamed the call: its ignore_logger only covers Sentry Logs."""
+        self.patch_config({"sentry_exclude_loggers": self.logger.name})
+        client = initialize_sentry(sentry_hooks.sentry_config)
+        client.transport = InMemoryTransport({"dsn": self.dsn})
+        self.addCleanup(remove_handler_ignore, self.logger.name)
+        self.log(logging.WARNING, "Test excluded breadcrumb")
+        other = self._quiet_logger("odoo.sentry.test.other")
+        other.error("Test event after an excluded breadcrumb")
+        event = client.transport.has_event(
+            "error", "Test event after an excluded breadcrumb"
+        )
+        self.assertTrue(event)
+        crumbs = [
+            c.get("message") for c in event.get("breadcrumbs", {}).get("values", [])
+        ]
+        self.assertNotIn("Test excluded breadcrumb", crumbs)
+
+    def test_privacy_defaults(self):
+        """No PII and scrubbed frame variables unless asked for. 3.x replaced
+        send_default_pii and include_local_variables with data_collection, whose
+        own defaults collect more than send_default_pii=False did."""
+        options = self.client.options
+        self.assertFalse(options["attach_stacktrace"])
+        if not const.SDK_3:
+            self.assertFalse(options["send_default_pii"])
+            self.assertTrue(options["include_local_variables"])
+            return
+        data_collection = options["data_collection"]
+        self.assertFalse(data_collection["user_info"])
+        self.assertEqual(data_collection["http_bodies"], [])
+        self.assertFalse(data_collection["database_query_data"])
+        self.assertEqual(data_collection["stack_frame_variables"], {"mode": "denylist"})
+
+    def test_no_send_default_pii_deprecation(self):
+        """2.78+ warns about send_default_pii whenever it is passed; it is only
+        passed when PII was asked for."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            initialize_sentry(sentry_hooks.sentry_config)
+        self.assertFalse(
+            [w for w in caught if "send_default_pii" in str(w.message)],
+            "send_default_pii passed although PII was not asked for",
+        )
+
+    def test_privacy_options_from_config(self):
+        """Config values are strings: "True" and "False" are read as booleans."""
+        self.patch_config(
+            {
+                "sentry_send_default_pii": "True",
+                "sentry_include_local_variables": "False",
+            }
+        )
+        options = initialize_sentry(sentry_hooks.sentry_config).options
+        if not const.SDK_3:
+            self.assertIs(options["send_default_pii"], True)
+            self.assertIs(options["include_local_variables"], False)
+        else:
+            self.assertTrue(options["data_collection"]["user_info"])
+            self.assertIs(options["data_collection"]["stack_frame_variables"], False)
+        self.patch_config({"sentry_send_default_pii": "False"})
+        options = initialize_sentry(sentry_hooks.sentry_config).options
+        if not const.SDK_3:
+            # not passed at all (see test_no_send_default_pii_deprecation)
+            self.assertFalse(options["send_default_pii"])
+        else:
+            self.assertFalse(options["data_collection"]["user_info"])
+
+    def test_context_failure_keeps_event(self):
+        """3.x drops an event when a callback raises: a request that cannot be
+        read costs the context, not the event."""
+        event = {"tags": {"include_context": True}, "message": "kept"}
+        with patch(
+            "odoo.addons.sentry.hooks.get_extra_context",
+            side_effect=RuntimeError("no request"),
+        ):
+            self.assertEqual(before_send(event, {})["message"], "kept")
