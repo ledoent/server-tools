@@ -29,37 +29,55 @@ def get_request_info(request):
 def get_extra_context(request):
     """
     Extracts additional context from the current request (if such is set).
+
+    before_send calls it for every event, so it must not raise: sentry-sdk drops
+    an event whose before_send raises.
     """
     try:
-        session = getattr(request, "session", {})
+        session = getattr(request, "session", None)
+        httprequest = getattr(request, "httprequest", None)
     except RuntimeError:
-        ctx = {}
-    else:
-        ctx = {
-            "tags": {
-                "database": session.get("db", None),
-            },
-            "user": {
-                "email": session.get("login", None),
-                "id": session.get("uid", None),
-            },
-            "extra": {
-                "context": session.get("context", {}),
-            },
-        }
-        if request.httprequest:
-            ctx.update({"request": get_request_info(request.httprequest)})
+        # No request bound: server startup, crons, other threads.
+        return {}
+    # Both are None inside Odoo 20's dispatch_rpc (XML-RPC, /jsonrpc), which
+    # binds the request to None while it runs.
+    ctx = {}
+    if session is not None:
+        ctx.update(
+            {
+                "tags": {
+                    "database": session.get("db", None),
+                },
+                "user": {
+                    "email": session.get("login", None),
+                    "id": session.get("uid", None),
+                },
+                "extra": {
+                    "context": session.get("context", {}),
+                },
+            }
+        )
+    if httprequest:
+        ctx.update({"request": get_request_info(httprequest)})
     return ctx
 
 
 class SanitizeOdooCookiesProcessor(SanitizePasswordsProcessor):
     """Custom :class:`raven.processors.Processor`.
-    Allows to sanitize sensitive Odoo cookies, namely the "session_id" cookie.
+    Allows to sanitize sensitive Odoo cookies, namely the "session_id" cookie,
+    on top of the passwords and keys of :class:`SanitizePasswordsProcessor`.
+
+    before_send runs only this processor, after get_extra_context has replaced
+    the request headers sentry-sdk filtered with the raw ones: so it also masks
+    the client's address, which sentry-sdk leaves out unless send_default_pii.
     """
 
-    KEYS = frozenset(
+    KEYS = SanitizePasswordsProcessor.KEYS | frozenset(
         [
             "session_id",
+            "x-forwarded-for",
+            "x-real-ip",
+            "remote_addr",
         ]
     )
 

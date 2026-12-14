@@ -66,6 +66,39 @@ class TestOdooCookieSanitizer(TransactionCase):
             f"a_session_id_here={proc.MASK}",
         )
 
+    def test_headers_keep_password_keys(self):
+        """The cookie sanitizer masks what the password sanitizer does, and the
+        client's address."""
+        data = {
+            "request": {
+                "headers": {
+                    "Authorization": "Bearer an-api-key",
+                    "X-Forwarded-For": "203.0.113.9",
+                    "X-Real-Ip": "203.0.113.9",
+                    "Host": "example.com",
+                },
+                "env": {"REMOTE_ADDR": "203.0.113.9", "SERVER_PORT": "443"},
+            }
+        }
+
+        proc = logutils.SanitizeOdooCookiesProcessor()
+        http = proc.process(data)["request"]
+        self.assertEqual(
+            http["headers"],
+            {
+                "Authorization": proc.MASK,
+                "X-Forwarded-For": proc.MASK,
+                "X-Real-Ip": proc.MASK,
+                "Host": "example.com",
+            },
+        )
+        self.assertEqual(http["env"], {"REMOTE_ADDR": proc.MASK, "SERVER_PORT": "443"})
+
+    def test_extra_context_inside_rpc_dispatch(self):
+        """Odoo 20's dispatch_rpc binds the request to None: no context, no
+        error."""
+        self.assertEqual(logutils.get_extra_context(None), {})
+
     def test_git_sha_failure(self):
         with self.assertRaises(logutils.InvalidGitRepository):
             # Assume this test file is not in the repo root
