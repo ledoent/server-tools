@@ -1,14 +1,18 @@
 # Copyright 2016-2017 Versada <https://versada.eu/>
 # Copyright 2026 Therp BV <https://therp.nl/>
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl).
+import contextvars
 import inspect
 import logging
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sentry_sdk.integrations.logging import _IGNORED_LOGGERS
 from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 from sentry_sdk.transport import HttpTransport
+from werkzeug.test import EnvironBuilder
+from werkzeug.wrappers import Request
 
 import odoo.http
 import odoo.http.router
@@ -129,6 +133,64 @@ class TestClientSetup(TransactionCase):
 
     def test_initialize_raven_sets_dsn(self):
         self.assertEqual(self.client.dsn, self.dsn)
+
+    def test_include_context_in_fresh_context(self):
+        """Odoo 20 runs each request in a fresh contextvars.Context, in the
+        threaded server and in prefork workers alike: the include_context tag must
+        still reach its events, or before_send adds no user or request context to
+        them."""
+        level, msg = logging.ERROR, "Test event from a fresh context"
+        contextvars.Context().run(self.log, level, msg)
+        event = self.client.transport.has_event("error", msg)
+        self.assertTrue(event, msg=f"Event: {msg} was not captured")
+        self.assertTrue(event.get("tags", {}).get("include_context"))
+
+    def log_in_request(self, request, level, msg):
+        """Log from a fresh contextvars.Context with `request` bound, as Odoo 20
+        serves a request."""
+
+        def run():
+            odoo.http.request_var.set(request)
+            self.log(level, msg)
+
+        contextvars.Context().run(run)
+
+    def test_request_context_in_fresh_context(self):
+        """A request's event carries its user, database and URL, and none of its
+        credentials or the client's address."""
+        environ = EnvironBuilder(
+            path="/json/2/res.partner/search_read",
+            method="POST",
+            headers={
+                "Authorization": "Bearer an-api-key",
+                "Cookie": "session_id=a-session; tz=UTC",
+                "X-Forwarded-For": "203.0.113.9",
+            },
+            environ_overrides={"REMOTE_ADDR": "203.0.113.9"},
+        ).get_environ()
+        request = SimpleNamespace(
+            session={"db": "a_db", "login": "user@example.com", "uid": 7},
+            httprequest=Request(environ),
+        )
+        level, msg = logging.ERROR, "Test event from a request"
+        self.log_in_request(request, level, msg)
+        event = self.client.transport.has_event("error", msg)
+        self.assertTrue(event, msg=f"Event: {msg} was not captured")
+        self.assertEqual(event["user"], {"email": "user@example.com", "id": 7})
+        self.assertEqual(event["tags"]["database"], "a_db")
+        self.assertEqual(
+            event["request"]["url"], "http://localhost/json/2/res.partner/search_read"
+        )
+        serialized = repr(event)
+        for secret in ("an-api-key", "a-session", "203.0.113.9"):
+            self.assertNotIn(secret, serialized)
+
+    def test_rpc_event_in_fresh_context(self):
+        """Odoo 20's dispatch_rpc (XML-RPC, /jsonrpc) binds the request to None
+        while it runs: an error logged there is still reported."""
+        level, msg = logging.ERROR, "Test event from an RPC call"
+        self.log_in_request(None, level, msg)
+        self.assertEventCaptured(self.client, "error", msg)
 
     def test_ignore_low_level_event(self):
         level, msg = logging.WARNING, "Test event, can be ignored"
